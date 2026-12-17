@@ -5,7 +5,8 @@ import "leaflet.markercluster";
 import "leaflet.markercluster/dist/MarkerCluster.css";
 import "leaflet.markercluster/dist/MarkerCluster.Default.css";
 
-const CARTO_DARK_TILES = "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png";
+const CARTO_BASEMAP_API_KEY = import.meta.env.VITE_CARTO_BASEMAP_API_KEY || "";
+const CARTO_DARK_TILES = `https://basemaps.cartocdn.com/rastertiles/dark_all/{z}/{x}/{y}{r}.png?key=${encodeURIComponent(CARTO_BASEMAP_API_KEY)}`;
 const CARTO_ATTRIBUTION =
   '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>';
 const ESRI_ATTRIBUTION =
@@ -17,8 +18,7 @@ const DEFAULT_BASEMAPS = {
     url: CARTO_DARK_TILES,
     options: {
       attribution: CARTO_ATTRIBUTION,
-      maxZoom: 19,
-      subdomains: "abcd"
+      maxZoom: 20
     }
   },
   satellite: {
@@ -75,9 +75,10 @@ function escapeHtml(value) {
     .replace(/'/g, "&#039;");
 }
 
-function popupHtml(properties, canManageInterest, canBuildCampaign, canSurveille) {
+function popupHtml(properties, canManageInterest, canBuildCampaign, canSurveille, canViewLocation) {
   const interestAction = properties.isMarkedInterest ? "remove" : "mark";
   const interestLabel = properties.isMarkedInterest ? "Remove" : "Mark As Interest";
+  const locationLabel = [properties.city, properties.state, properties.country].filter(Boolean).join(", ") || "Unknown area";
   return `
     <div class="event-popup-card">
       <div class="event-popup-topline">
@@ -85,7 +86,7 @@ function popupHtml(properties, canManageInterest, canBuildCampaign, canSurveille
         <strong>${properties.isMarkedInterest ? "interest" : escapeHtml(properties.confidence || "n/a")}</strong>
       </div>
       <div class="event-popup-brief">${escapeHtml(properties.brief || "No event brief available.")}</div>
-      <div class="event-popup-meta">${escapeHtml(properties.country || "Unknown area")} · ${escapeHtml(properties.startedAt || "")}</div>
+      <div class="event-popup-meta">${escapeHtml(locationLabel)} · ${escapeHtml(properties.startedAt || "")}</div>
       ${
         canManageInterest
           ? `<button class="map-interest-action" type="button" data-action="${interestAction}" data-event-id="${escapeHtml(properties.id)}">${interestLabel}</button>`
@@ -99,6 +100,11 @@ function popupHtml(properties, canManageInterest, canBuildCampaign, canSurveille
       ${
         canSurveille
           ? `<button class="map-surveille-action" type="button" data-event-id="${escapeHtml(properties.id)}">Surveille</button>`
+          : ""
+      }
+      ${
+        canViewLocation
+          ? `<button class="map-location-action" type="button" data-event-id="${escapeHtml(properties.id)}">Analyze Location</button>`
           : ""
       }
     </div>
@@ -259,6 +265,7 @@ export default function MapPanel({
   onInterestAction,
   onBuildCampaign,
   onSurveille,
+  onViewLocation,
   heatmapEventIds = [],
   heatmapDetails = null,
   heatmapOnly = false,
@@ -287,6 +294,8 @@ export default function MapPanel({
             id: feature.properties.id,
             eventClass: feature.properties.event_class,
             country: feature.properties.country || "",
+            state: feature.properties.state || feature.properties.admin1 || "",
+            city: feature.properties.city || "",
             startedAt: feature.properties.started_at || "",
             confidence: feature.properties.ai_confidence || "",
             brief: feature.properties.description || "No event brief available.",
@@ -382,6 +391,7 @@ export default function MapPanel({
     const canManageInterest = typeof onInterestAction === "function";
     const canBuildCampaign = typeof onBuildCampaign === "function";
     const canSurveille = typeof onSurveille === "function";
+    const canViewLocation = typeof onViewLocation === "function";
 
     markerByIdRef.current = new Map();
     clusterGroup.clearLayers();
@@ -400,7 +410,7 @@ export default function MapPanel({
             keyboard: true,
             title: feature.properties.brief
           });
-          marker.bindPopup(popupHtml(feature.properties, canManageInterest, canBuildCampaign, canSurveille), {
+          marker.bindPopup(popupHtml(feature.properties, canManageInterest, canBuildCampaign, canSurveille, canViewLocation), {
             className: "event-leaflet-popup",
             closeButton: false,
             maxWidth: 320
@@ -411,6 +421,7 @@ export default function MapPanel({
             const interestButton = popupElement?.querySelector(".map-interest-action");
             const buildButton = popupElement?.querySelector(".map-build-campaign-action");
             const surveilleButton = popupElement?.querySelector(".map-surveille-action");
+            const locationButton = popupElement?.querySelector(".map-location-action");
             interestButton?.addEventListener(
               "click",
               async (clickEvent) => {
@@ -446,6 +457,15 @@ export default function MapPanel({
               },
               { once: true }
             );
+            locationButton?.addEventListener(
+              "click",
+              (clickEvent) => {
+                clickEvent.preventDefault();
+                clickEvent.stopPropagation();
+                onViewLocation?.(feature.properties.id);
+              },
+              { once: true }
+            );
           });
           markerByIdRef.current.set(feature.properties.id, marker);
           return marker;
@@ -454,7 +474,7 @@ export default function MapPanel({
     );
 
     clusterGroup.addLayer(geoJsonLayer);
-  }, [features, selectedEventId, onSelectEvent, onInterestAction, onBuildCampaign, onSurveille, heatmapOnly]);
+  }, [features, selectedEventId, onSelectEvent, onInterestAction, onBuildCampaign, onSurveille, onViewLocation, heatmapOnly]);
 
   useEffect(() => {
     const heatLayer = heatLayerRef.current;

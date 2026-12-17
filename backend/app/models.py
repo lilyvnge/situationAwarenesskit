@@ -152,6 +152,35 @@ class EventSource(BaseModel):
     ingested_at: Optional[datetime] = None
 
 
+class EventActorParticipant(BaseModel):
+    actor_id: int
+    canonical_name: str
+    aliases: List[str] = Field(default_factory=list)
+    role: str
+    side: str
+    raw_name: Optional[str] = None
+    actor_type: Optional[str] = None
+    country: Optional[str] = None
+    confidence: Optional[str] = None
+    is_primary: bool = False
+
+
+class ActorIdentity(BaseModel):
+    id: int
+    name: str
+    aliases: List[str] = Field(default_factory=list)
+    type: Optional[str] = None
+    country: Optional[str] = None
+    event_count: int = 0
+
+
+class ActorIdentityMerge(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_actor_ids: List[int] = Field(min_length=1)
+    additional_aliases: List[str] = Field(default_factory=list, max_length=50)
+
+
 class EventLinkDetail(BaseModel):
     id: int
     related_event_id: int
@@ -166,12 +195,14 @@ class EventLinkDetail(BaseModel):
     related_description: Optional[str] = None
     related_weapon_system: Optional[str] = None
     related_weapon_category: Optional[str] = None
+    related_actor_participants: List[Dict[str, Any]] = Field(default_factory=list)
     shared_actor_names: List[str] = Field(default_factory=list)
     shared_location_name: Optional[str] = None
     shared_weapon: Optional[str] = None
     distance_km: Optional[float] = None
     time_delta_hours: Optional[float] = None
     link_factors: List[str] = Field(default_factory=list)
+    location_class_count: int = 0
     relationship_type: Optional[str] = None
     link_confidence: Optional[float] = None
     status: str
@@ -213,6 +244,7 @@ class EventDetail(BaseModel):
     source_rating: Optional[str]
     source_tier: Optional[int]
     sources: List[EventSource] = Field(default_factory=list)
+    actor_participants: List[EventActorParticipant] = Field(default_factory=list)
     proposed_links: List[EventLinkDetail] = Field(default_factory=list)
     raw_text: Optional[str]
     clean_text: Optional[str]

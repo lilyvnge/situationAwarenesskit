@@ -32,8 +32,8 @@ export default function TimelinePanel({ events, onSelectEvent }) {
               </linearGradient>
             </defs>
             <CartesianGrid strokeDasharray="3 3" stroke="var(--control-border)" vertical={false} />
-            <XAxis dataKey="day" tick={{ fill: "var(--muted)", fontSize: 11 }} />
-            <YAxis allowDecimals={false} tick={{ fill: "var(--muted)", fontSize: 11 }} />
+            <XAxis dataKey="day" tick={{ fill: "var(--muted)", fontSize: 13 }} />
+            <YAxis allowDecimals={false} tick={{ fill: "var(--muted)", fontSize: 13 }} />
             <Tooltip
               cursor={{ fill: "rgba(43, 140, 255, 0.08)" }}
               contentStyle={{

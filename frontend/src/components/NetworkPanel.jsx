@@ -50,6 +50,12 @@ function compactLocation(node) {
   return node?.location_name || [node?.city, node?.state || node?.admin1, node?.country].filter(Boolean).join(", ") || "n/a";
 }
 
+function participantSummary(node) {
+  const participants = node?.actor_participants || [];
+  if (!participants.length) return null;
+  return participants.map((participant) => `${participant.side}: ${participant.canonical_name}`).join("; ");
+}
+
 function linkEndpointId(endpoint) {
   return typeof endpoint === "object" ? endpoint.id : endpoint;
 }
@@ -61,6 +67,7 @@ function nodeLabel(node) {
     `Location: ${compactLocation(node)}`,
     `Initiator: ${formatValue(node.actor_initiator_name)}`,
     `Target: ${formatValue(node.actor_target_name)}`,
+    `Participants: ${formatValue(participantSummary(node))}`,
     `Weapon: ${formatValue(node.weapon_system || node.weapon_category)}`,
     `Started: ${formatDateTime(node.started_at)}`,
     `Severity: ${formatValue(node.severity)}`
@@ -72,6 +79,7 @@ function linkLabel(link) {
     `${formatValue(link.relationship_type)} · confidence ${Number(link.link_confidence || 0).toFixed(2)}`,
     `Status: ${formatValue(link.status)}`,
     `Factors: ${formatValue(link.link_factors)}`,
+    link.location_class_count ? `Location-class pattern: ${link.location_class_count} events` : null,
     `Shared actors: ${formatValue(link.shared_actor_names)}`,
     `Shared location: ${formatValue(link.shared_location_name)}`,
     `Shared weapon: ${formatValue(link.shared_weapon)}`,
@@ -98,6 +106,7 @@ function NodeSummary({ node, degree }) {
         <div><span>Severity</span><strong>{node.severity ? `${node.severity}/5` : "n/a"}</strong></div>
         <div><span>Initiator</span><strong>{formatValue(node.actor_initiator_name)}</strong></div>
         <div><span>Target</span><strong>{formatValue(node.actor_target_name)}</strong></div>
+        <div><span>Participants</span><strong>{formatValue(participantSummary(node))}</strong></div>
         <div><span>Weapon</span><strong>{formatValue(node.weapon_system || node.weapon_category)}</strong></div>
         <div><span>Links</span><strong>{degree}</strong></div>
       </div>
@@ -142,7 +151,8 @@ function LinkInspector({ links, nodesById, selectedEventId, onSelectEvent }) {
           ...(link.link_factors || []).filter(Boolean).slice(0, 5),
           ...(link.shared_actor_names || []).filter(Boolean).slice(0, 2),
           link.shared_location_name,
-          link.shared_weapon
+          link.shared_weapon,
+          link.location_class_count ? `${link.location_class_count} same-class location events` : null
         ].filter(Boolean);
         return (
           <button
@@ -279,7 +289,7 @@ export default function NetworkPanel({ network, selectedEventId, onSelectEvent }
 
     if (selected || connected || hovered) {
       const label = selected ? `#${node.id} ${compactLocation(node)}` : `#${node.id}`;
-      const fontSize = selected ? 11 : 9;
+      const fontSize = selected ? 13 : 11;
       ctx.font = `${fontSize / globalScale}px IBM Plex Mono, monospace`;
       ctx.textAlign = "center";
       ctx.textBaseline = "top";

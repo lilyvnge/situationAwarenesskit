@@ -118,6 +118,36 @@ function SourceList({ sources }) {
   );
 }
 
+function ActorParticipants({ participants }) {
+  if (!participants?.length) {
+    return <p className="empty-note">No canonical participants recorded.</p>;
+  }
+
+  return (
+    <div className="actor-participant-list">
+      {participants.map((participant) => (
+        <article
+          className="actor-participant-row"
+          key={`${participant.actor_id}-${participant.role}-${participant.side}`}
+        >
+          <div className="actor-participant-heading">
+            <strong>{participant.canonical_name}</strong>
+            <span>{participant.side} · {participant.role}</span>
+          </div>
+          {participant.raw_name && participant.raw_name !== participant.canonical_name && (
+            <small>Reported as: {participant.raw_name}</small>
+          )}
+          <div className="actor-participant-meta">
+            <span>{participant.actor_type || "unknown type"}</span>
+            <span>{participant.confidence || "unknown confidence"}</span>
+            {(participant.aliases || []).slice(0, 5).map((alias) => <span key={alias}>{alias}</span>)}
+          </div>
+        </article>
+      ))}
+    </div>
+  );
+}
+
 function LinkList({ eventId, links, canAct, onAction }) {
   const [busyLinkId, setBusyLinkId] = useState(null);
 
@@ -181,8 +211,16 @@ function LinkList({ eventId, links, canAct, onAction }) {
               <strong>{formatValue(link.related_weapon_system || link.related_weapon_category)}</strong>
             </div>
             <div>
+              <span className="label">Related Actors</span>
+              <strong>{formatValue((link.related_actor_participants || []).map((participant) => participant.canonical_name))}</strong>
+            </div>
+            <div>
               <span className="label">Link Factors</span>
               <strong>{formatValue(compactList(link.link_factors))}</strong>
+            </div>
+            <div>
+              <span className="label">Location-Class Pattern</span>
+              <strong>{link.location_class_count ? `${link.location_class_count} matching events` : "n/a"}</strong>
             </div>
           </div>
           {link.related_description && <p className="link-description">{link.related_description}</p>}
@@ -523,6 +561,11 @@ export default function EventDetailPanel({ eventDetail, onEventUpdated }) {
           <Item label="Intelligence Gaps" value={eventDetail.intelligence_gaps} />
         </div>
       )}
+
+      <div className="detail-text-block">
+        <h3>Actors and Sides</h3>
+        <ActorParticipants participants={eventDetail.actor_participants} />
+      </div>
 
       <div className="detail-text-block">
         <h3>INT Sources</h3>

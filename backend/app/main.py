@@ -3,7 +3,9 @@ import time
 import urllib.parse
 import urllib.error
 import urllib.request
-from typing import Dict, List, Optional
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,6 +17,8 @@ from .config import settings
 from .db import execute, fetch_all, fetch_one
 from .linking_rules import IGNORED_SHARED_ACTOR_NAMES, IGNORED_SHARED_WEAPON_NAMES
 from .models import (
+    ActorIdentity,
+    ActorIdentityMerge,
     AuthUser,
     ClassifyRequest,
     ClassifyResponse,
@@ -299,6 +303,18 @@ def _read_maxar_error(error: urllib.error.HTTPError) -> str:
     except Exception:
         pass
     return error.reason or "Maxar catalog search failed"
+
+
+def _quote_websearch_term(value: str) -> str:
+    cleaned = " ".join(value.replace('"', " ").split())
+    if not cleaned:
+        return ""
+    return f'"{cleaned}"' if " " in cleaned else cleaned
+
+
+def _build_websearch_expression(terms: List[str]) -> str:
+    quoted_terms = [_quote_websearch_term(term) for term in terms]
+    return " OR ".join(term for term in quoted_terms if term)
 
 
 def _maxar_headers() -> Dict[str, str]:
@@ -693,6 +709,373 @@ def list_events(
     return GeoJSONFeatureCollection(features=features)
 
 
+@app.get("/search/reports")
+def search_reports(
+    q: str = Query(min_length=1, max_length=200),
+    start_date: Optional[datetime] = Query(default=None),
+    end_date: Optional[datetime] = Query(default=None),
+    country: Optional[str] = Query(default=None, max_length=200),
+    admin1: Optional[str] = Query(default=None, max_length=200),
+    city: Optional[str] = Query(default=None, max_length=200),
+    event_class: Optional[str] = Query(default=None, max_length=100),
+    actor: Optional[str] = Query(default=None, max_length=200),
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    _: AuthUser = Depends(require_roles("admin", "analyst", "viewer")),
+) -> Dict[str, object]:
+    keyword = q.strip()
+    if not keyword:
+        raise HTTPException(status_code=422, detail="Search keyword cannot be empty")
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(status_code=422, detail="start_date must be before end_date")
+
+    vocabulary = fetch_one(
+        """
+        SELECT
+            term.id,
+            term.canonical_term,
+            COALESCE(
+                ARRAY_AGG(alias.alias ORDER BY LENGTH(alias.alias), alias.alias)
+                    FILTER (WHERE alias.alias IS NOT NULL),
+                ARRAY[]::text[]
+            ) AS aliases
+        FROM search_terms term
+        LEFT JOIN search_term_aliases alias ON alias.term_id = term.id
+        WHERE LOWER(term.canonical_term) = LOWER(%(keyword)s)
+           OR EXISTS (
+                SELECT 1
+                FROM search_term_aliases match_alias
+                WHERE match_alias.term_id = term.id
+                  AND LOWER(match_alias.alias) = LOWER(%(keyword)s)
+           )
+        GROUP BY term.id, term.canonical_term
+        ORDER BY CASE WHEN LOWER(term.canonical_term) = LOWER(%(keyword)s) THEN 0 ELSE 1 END
+        LIMIT 1
+        """,
+        {"keyword": keyword},
+    )
+    expanded_terms = []
+    if vocabulary:
+        expanded_terms = list(
+            dict.fromkeys([vocabulary["canonical_term"], *(vocabulary.get("aliases") or [])])
+        )
+    if not expanded_terms:
+        expanded_terms = [keyword]
+
+    search_expression = _build_websearch_expression(expanded_terms)
+    params: Dict[str, object] = {
+        "search_expression": search_expression,
+        "limit": limit,
+        "offset": offset,
+    }
+    filters = ["s.search_document @@ search_input.search_query"]
+    analytical_time = "COALESCE(e.started_at, s.posted_at, s.ingested_at)"
+
+    if start_date:
+        filters.append(f"{analytical_time} >= %(start_date)s")
+        params["start_date"] = start_date
+    if end_date:
+        filters.append(f"{analytical_time} <= %(end_date)s")
+        params["end_date"] = end_date
+    if country:
+        filters.append("LOWER(COALESCE(e.country, '')) LIKE LOWER(%(country)s)")
+        params["country"] = f"%{country.strip()}%"
+    if admin1:
+        filters.append("LOWER(COALESCE(e.state, e.admin1, '')) LIKE LOWER(%(admin1)s)")
+        params["admin1"] = f"%{admin1.strip()}%"
+    if city:
+        filters.append("LOWER(COALESCE(e.city, '')) LIKE LOWER(%(city)s)")
+        params["city"] = f"%{city.strip()}%"
+    if event_class:
+        filters.append("e.event_class = %(event_class)s")
+        params["event_class"] = event_class
+    if actor:
+        filters.append(
+            """
+            (
+                LOWER(COALESCE(ai.name, '')) LIKE LOWER(%(actor)s)
+                OR LOWER(COALESCE(at.name, '')) LIKE LOWER(%(actor)s)
+                OR EXISTS (
+                    SELECT 1
+                    FROM event_actor_participants filter_participant
+                    JOIN actors filter_actor ON filter_actor.id = filter_participant.actor_id
+                    WHERE filter_participant.event_id = e.id
+                      AND LOWER(filter_actor.name) LIKE LOWER(%(actor)s)
+                )
+            )
+            """
+        )
+        params["actor"] = f"%{actor.strip()}%"
+
+    where_sql = " AND ".join(filters)
+    report_text = "COALESCE(NULLIF(s.translated_text, ''), NULLIF(s.clean_text, ''), s.raw_text, '')"
+    base_cte = f"""
+        WITH search_input AS (
+            SELECT WEBSEARCH_TO_TSQUERY('english'::regconfig, %(search_expression)s) AS search_query
+        ),
+        matched AS (
+            SELECT
+                s.id AS source_id,
+                s.source_url,
+                s.source_handle,
+                s.source_rating,
+                s.source_tier,
+                s.posted_at,
+                s.ingested_at,
+                {report_text} AS report_text,
+                TS_RANK_CD(s.search_document, search_input.search_query)::float AS search_rank,
+                TS_HEADLINE(
+                    'english'::regconfig,
+                    {report_text},
+                    search_input.search_query,
+                    'StartSel=[[[H]]], StopSel=[[[/H]]], MaxWords=42, MinWords=12, ShortWord=2, HighlightAll=FALSE'
+                ) AS headline,
+                {analytical_time} AS analytical_time,
+                CASE
+                    WHEN e.started_at IS NOT NULL THEN 'event_occurrence'
+                    WHEN s.posted_at IS NOT NULL THEN 'report_posted'
+                    ELSE 'report_ingested'
+                END AS time_basis,
+                e.id AS event_id,
+                e.event_class,
+                e.event_subclass,
+                e.description,
+                e.country,
+                e.admin1,
+                COALESCE(e.state, e.admin1) AS state,
+                e.city,
+                e.started_at,
+                e.created_at AS event_created_at,
+                e.ai_confidence,
+                e.status AS event_status,
+                e.weapon_system,
+                e.weapon_category,
+                e.severity,
+                e.escalation_potential,
+                e.strategic_impact,
+                e.event_phase,
+                e.intelligence_gaps,
+                e.is_marked_interest,
+                ST_X(e.geom) AS longitude,
+                ST_Y(e.geom) AS latitude,
+                COALESCE(
+                    (
+                        SELECT ARRAY_AGG(DISTINCT participant_actor.name ORDER BY participant_actor.name)
+                        FROM event_actor_participants participant
+                        JOIN actors participant_actor ON participant_actor.id = participant.actor_id
+                        WHERE participant.event_id = e.id
+                    ),
+                    ARRAY_REMOVE(ARRAY[ai.name, at.name], NULL),
+                    ARRAY[]::text[]
+                ) AS actor_names,
+                COALESCE(
+                    (
+                        SELECT ARRAY_AGG(DISTINCT campaign.name ORDER BY campaign.name)
+                        FROM campaign_events membership
+                        JOIN campaigns campaign ON campaign.id = membership.campaign_id
+                        WHERE membership.event_id = e.id
+                          AND campaign.status <> 'deleted'
+                    ),
+                    ARRAY[]::text[]
+                ) AS campaign_names
+            FROM osint_sources s
+            CROSS JOIN search_input
+            LEFT JOIN events e ON e.osint_source_id = s.id
+            LEFT JOIN actors ai ON ai.id = e.actor_initiator_id
+            LEFT JOIN actors at ON at.id = e.actor_target_id
+            WHERE {where_sql}
+        )
+    """
+
+    summary = fetch_one(
+        base_cte
+        + """
+        SELECT
+            COUNT(*)::int AS report_count,
+            COUNT(DISTINCT event_id)::int AS event_count,
+            COUNT(DISTINCT event_id) FILTER (
+                WHERE longitude IS NOT NULL AND latitude IS NOT NULL
+            )::int AS mapped_event_count,
+            COUNT(*) FILTER (
+                WHERE event_id IS NULL OR longitude IS NULL OR latitude IS NULL
+            )::int AS unmapped_report_count,
+            COUNT(
+                DISTINCT ROW(
+                    LOWER(COALESCE(city, '')),
+                    LOWER(COALESCE(state, '')),
+                    LOWER(COALESCE(country, ''))
+                )
+            ) FILTER (
+                WHERE NULLIF(city, '') IS NOT NULL
+                   OR NULLIF(state, '') IS NOT NULL
+                   OR NULLIF(country, '') IS NOT NULL
+            )::int AS location_count,
+            MIN(analytical_time) AS earliest_at,
+            MAX(analytical_time) AS latest_at,
+            ROUND(AVG(severity)::numeric, 1)::float AS average_severity,
+            MAX(severity) AS max_severity,
+            COUNT(*) FILTER (WHERE escalation_potential = 'high')::int AS high_escalation_count
+        FROM matched
+        """,
+        params,
+    ) or {}
+
+    reports = fetch_all(
+        base_cte
+        + """
+        SELECT *
+        FROM matched
+        ORDER BY search_rank DESC, analytical_time DESC NULLS LAST, source_id DESC
+        LIMIT %(limit)s
+        OFFSET %(offset)s
+        """,
+        params,
+    )
+
+    event_rows = fetch_all(
+        base_cte
+        + """
+        SELECT DISTINCT ON (event_id)
+            event_id AS id,
+            event_class,
+            event_subclass,
+            description,
+            country,
+            admin1,
+            state,
+            city,
+            started_at,
+            event_created_at AS created_at,
+            ai_confidence,
+            event_status AS status,
+            weapon_system,
+            weapon_category,
+            severity,
+            escalation_potential,
+            strategic_impact,
+            event_phase,
+            intelligence_gaps,
+            is_marked_interest,
+            longitude,
+            latitude
+        FROM matched
+        WHERE event_id IS NOT NULL
+        ORDER BY event_id, search_rank DESC
+        LIMIT 1000
+        """,
+        params,
+    )
+
+    daily_counts = fetch_all(
+        base_cte
+        + """
+        SELECT
+            analytical_time::date AS date,
+            COUNT(*)::int AS report_count,
+            COUNT(DISTINCT event_id)::int AS event_count
+        FROM matched
+        WHERE analytical_time IS NOT NULL
+        GROUP BY analytical_time::date
+        ORDER BY date
+        """,
+        params,
+    )
+
+    signal_rows = fetch_all(
+        base_cte
+        + """
+        , signals AS (
+            SELECT 'event_class'::text AS category, COALESCE(event_class, 'Unclassified') AS name
+            FROM matched
+            UNION ALL
+            SELECT
+                'location'::text,
+                COALESCE(
+                    NULLIF(CONCAT_WS(', ', NULLIF(city, ''), NULLIF(state, ''), NULLIF(country, '')), ''),
+                    'Unmapped'
+                )
+            FROM matched
+            UNION ALL
+            SELECT 'weapon'::text, COALESCE(NULLIF(weapon_system, ''), NULLIF(weapon_category, ''), 'Unspecified')
+            FROM matched
+            UNION ALL
+            SELECT 'actor'::text, actor_name
+            FROM matched
+            CROSS JOIN LATERAL UNNEST(actor_names) AS actor_name
+            UNION ALL
+            SELECT 'campaign'::text, campaign_name
+            FROM matched
+            CROSS JOIN LATERAL UNNEST(campaign_names) AS campaign_name
+        )
+        SELECT category, name, COUNT(*)::int AS count
+        FROM signals
+        WHERE NULLIF(name, '') IS NOT NULL
+        GROUP BY category, name
+        ORDER BY category, count DESC, name
+        """,
+        params,
+    )
+
+    signals: Dict[str, List[Dict[str, object]]] = {
+        "event_classes": [],
+        "locations": [],
+        "weapons": [],
+        "actors": [],
+        "campaigns": [],
+    }
+    category_keys = {
+        "event_class": "event_classes",
+        "location": "locations",
+        "weapon": "weapons",
+        "actor": "actors",
+        "campaign": "campaigns",
+    }
+    for row in signal_rows:
+        key = category_keys[row["category"]]
+        if len(signals[key]) < 12:
+            signals[key].append({"name": row["name"], "count": row["count"]})
+
+    features: List[Dict[str, object]] = []
+    for row in event_rows:
+        geometry = None
+        if row["longitude"] is not None and row["latitude"] is not None:
+            geometry = {
+                "type": "Point",
+                "coordinates": [row["longitude"], row["latitude"]],
+            }
+        properties = {
+            key: value
+            for key, value in row.items()
+            if key not in {"longitude", "latitude"}
+        }
+        features.append(
+            {
+                "type": "Feature",
+                "geometry": geometry,
+                "properties": properties,
+            }
+        )
+
+    return {
+        "query": {
+            "keyword": keyword,
+            "canonical_term": vocabulary["canonical_term"] if vocabulary else keyword,
+            "expanded_terms": expanded_terms,
+            "vocabulary_expanded": bool(vocabulary),
+        },
+        "summary": summary,
+        "reports": reports,
+        "events": {"type": "FeatureCollection", "features": features},
+        "daily_counts": daily_counts,
+        "signals": signals,
+        "pagination": {
+            "limit": limit,
+            "offset": offset,
+            "total": int(summary.get("report_count") or 0),
+        },
+    }
+
+
 @app.get("/events/network")
 def event_network(
     event_id: Optional[int] = Query(default=None),
@@ -743,13 +1126,479 @@ def event_network(
             e.event_class,
             e.country,
             e.started_at,
-            e.ai_confidence
+            e.ai_confidence,
+            COALESCE(
+                (
+                    SELECT JSONB_AGG(
+                        JSONB_BUILD_OBJECT(
+                            'actor_id', participant.actor_id,
+                            'canonical_name', actor.name,
+                            'aliases', COALESCE(actor.aliases, ARRAY[]::text[]),
+                            'role', participant.role,
+                            'side', participant.side,
+                            'raw_name', participant.raw_name
+                        )
+                        ORDER BY participant.side, participant.role, participant.id
+                    )
+                    FROM event_actor_participants participant
+                    JOIN actors actor ON actor.id = participant.actor_id
+                    WHERE participant.event_id = e.id
+                ),
+                '[]'::jsonb
+            ) AS actor_participants
         FROM events e
         WHERE e.id = ANY(%(node_ids)s)
     """
     nodes = fetch_all(node_query, {"node_ids": list(node_ids)})
 
     return {"nodes": nodes, "edges": links}
+
+
+@app.get("/actors", response_model=List[ActorIdentity])
+def list_actor_identities(
+    search: Optional[str] = Query(default=None, max_length=160),
+    limit: int = Query(default=100, ge=1, le=500),
+    _: AuthUser = Depends(require_roles("admin", "analyst")),
+) -> List[ActorIdentity]:
+    return fetch_all(
+        """
+        SELECT
+            actor.id,
+            actor.name,
+            COALESCE(actor.aliases, ARRAY[]::text[]) AS aliases,
+            actor.type,
+            actor.country,
+            COUNT(DISTINCT participant.event_id)::int AS event_count
+        FROM actors actor
+        LEFT JOIN event_actor_participants participant ON participant.actor_id = actor.id
+        WHERE %(search)s::text IS NULL
+           OR actor.name ILIKE '%%' || %(search)s::text || '%%'
+           OR EXISTS (
+                SELECT 1
+                FROM actor_aliases actor_alias
+                WHERE actor_alias.actor_id = actor.id
+                  AND actor_alias.alias ILIKE '%%' || %(search)s::text || '%%'
+           )
+        GROUP BY actor.id, actor.name, actor.aliases, actor.type, actor.country
+        ORDER BY event_count DESC, actor.name
+        LIMIT %(limit)s
+        """,
+        {"search": search, "limit": limit},
+    )
+
+
+@app.post("/admin/actors/{actor_id}/merge", response_model=ActorIdentity)
+def merge_actor_identity_records(
+    actor_id: int,
+    payload: ActorIdentityMerge,
+    user: AuthUser = Depends(require_roles("admin")),
+) -> ActorIdentity:
+    if actor_id in payload.source_actor_ids:
+        raise HTTPException(status_code=400, detail="Target actor cannot also be a source actor")
+
+    target = fetch_one("SELECT id FROM actors WHERE id = %(actor_id)s", {"actor_id": actor_id})
+    if not target:
+        raise HTTPException(status_code=404, detail="Target actor not found")
+
+    source_ids = sorted(set(payload.source_actor_ids))
+    sources = fetch_all("SELECT id FROM actors WHERE id = ANY(%(source_ids)s)", {"source_ids": source_ids})
+    if len(sources) != len(source_ids):
+        raise HTTPException(status_code=404, detail="One or more source actors were not found")
+
+    fetch_one(
+        "SELECT merge_actor_identities(%(target_id)s, %(source_ids)s, %(aliases)s) AS actor_id",
+        {
+            "target_id": actor_id,
+            "source_ids": source_ids,
+            "aliases": [alias.strip() for alias in payload.additional_aliases if alias.strip()],
+        },
+    )
+    execute(
+        """
+        INSERT INTO audit_log (entity_type, entity_id, action, actor, details)
+        VALUES ('actor', %(entity_id)s, 'actor_identities_merged', %(actor)s, %(details)s)
+        """,
+        {
+            "entity_id": actor_id,
+            "actor": user.username,
+            "details": f"source_actor_ids={source_ids}",
+        },
+    )
+    merged = fetch_one(
+        """
+        SELECT
+            actor.id,
+            actor.name,
+            COALESCE(actor.aliases, ARRAY[]::text[]) AS aliases,
+            actor.type,
+            actor.country,
+            COUNT(DISTINCT participant.event_id)::int AS event_count
+        FROM actors actor
+        LEFT JOIN event_actor_participants participant ON participant.actor_id = actor.id
+        WHERE actor.id = %(actor_id)s
+        GROUP BY actor.id, actor.name, actor.aliases, actor.type, actor.country
+        """,
+        {"actor_id": actor_id},
+    )
+    return ActorIdentity(**merged)
+
+
+@app.get("/locations")
+def list_locations(
+    lookback_days: int = Query(default=30, ge=7, le=365),
+    limit: int = Query(default=250, ge=1, le=1000),
+    _: AuthUser = Depends(require_roles("admin", "analyst", "viewer")),
+) -> List[Dict[str, object]]:
+    return fetch_all(
+        """
+        WITH recent_events AS (
+            SELECT
+                e.id,
+                e.event_class,
+                e.country,
+                NULLIF(TRIM(COALESCE(e.state, e.admin1)), '') AS admin1,
+                NULLIF(TRIM(e.city), '') AS city,
+                COALESCE(e.started_at, e.created_at) AS event_time,
+                e.severity,
+                ST_X(e.geom) AS longitude,
+                ST_Y(e.geom) AS latitude
+            FROM events e
+            WHERE COALESCE(e.started_at, e.created_at) >= NOW() - make_interval(days => %(lookback_days)s)
+        ),
+        location_events AS (
+            SELECT
+                'city'::text AS scope,
+                city AS name,
+                admin1,
+                country,
+                id,
+                event_class,
+                event_time,
+                severity,
+                longitude,
+                latitude
+            FROM recent_events
+            WHERE city IS NOT NULL
+            UNION ALL
+            SELECT
+                'admin1'::text AS scope,
+                admin1 AS name,
+                admin1,
+                country,
+                id,
+                event_class,
+                event_time,
+                severity,
+                longitude,
+                latitude
+            FROM recent_events
+            WHERE admin1 IS NOT NULL
+        )
+        SELECT
+            scope,
+            name,
+            admin1,
+            country,
+            COUNT(*)::int AS event_count,
+            COUNT(*) FILTER (WHERE event_time >= NOW() - INTERVAL '7 days')::int AS recent_7d_count,
+            COUNT(*) FILTER (
+                WHERE event_time >= NOW() - INTERVAL '14 days'
+                  AND event_time < NOW() - INTERVAL '7 days'
+            )::int AS previous_7d_count,
+            COUNT(DISTINCT event_class)::int AS class_count,
+            ROUND(AVG(severity)::numeric, 1)::float AS average_severity,
+            MAX(severity) AS max_severity,
+            MAX(event_time) AS latest_event_at,
+            ROUND(AVG(longitude)::numeric, 6)::float AS longitude,
+            ROUND(AVG(latitude)::numeric, 6)::float AS latitude
+        FROM location_events
+        GROUP BY scope, name, admin1, country
+        ORDER BY event_count DESC, latest_event_at DESC NULLS LAST, name
+        LIMIT %(limit)s
+        """,
+        {"lookback_days": lookback_days, "limit": limit},
+    )
+
+
+@app.get("/locations/analysis")
+def get_location_analysis(
+    scope: str = Query(pattern="^(city|admin1)$"),
+    name: str = Query(min_length=1, max_length=200),
+    country: Optional[str] = Query(default=None, max_length=200),
+    admin1: Optional[str] = Query(default=None, max_length=200),
+    lookback_days: int = Query(default=30, ge=7, le=365),
+    _: AuthUser = Depends(require_roles("admin", "analyst", "viewer")),
+) -> Dict[str, object]:
+    params: Dict[str, Any] = {
+        "name": name.strip(),
+        "lookback_days": lookback_days,
+        "ignored_shared_actor_names": IGNORED_SHARED_ACTOR_NAMES_PARAM,
+        "ignored_shared_weapon_names": IGNORED_SHARED_WEAPON_NAMES_PARAM,
+    }
+    where = ["COALESCE(e.started_at, e.created_at) >= NOW() - make_interval(days => %(lookback_days)s)"]
+    if scope == "city":
+        where.append("LOWER(TRIM(e.city)) = LOWER(%(name)s)")
+        if admin1:
+            where.append("LOWER(TRIM(COALESCE(e.state, e.admin1))) = LOWER(%(admin1)s)")
+            params["admin1"] = admin1.strip()
+    else:
+        where.append("LOWER(TRIM(COALESCE(e.state, e.admin1))) = LOWER(%(name)s)")
+    if country:
+        where.append("LOWER(TRIM(e.country)) = LOWER(%(country)s)")
+        params["country"] = country.strip()
+
+    where_sql = " AND ".join(where)
+    event_rows = fetch_all(
+        f"""
+        SELECT
+            e.id,
+            e.event_class,
+            e.event_subclass,
+            e.description,
+            e.country,
+            e.admin1,
+            COALESCE(e.state, e.admin1) AS state,
+            e.city,
+            e.started_at,
+            e.created_at,
+            e.ai_confidence,
+            e.status,
+            e.weapon_system,
+            e.weapon_category,
+            e.severity,
+            e.escalation_potential,
+            e.strategic_impact,
+            e.event_phase,
+            e.intelligence_gaps,
+            e.is_marked_interest,
+            ai.name AS actor_initiator_name,
+            at.name AS actor_target_name,
+            COALESCE(
+                (
+                    SELECT JSONB_AGG(
+                        JSONB_BUILD_OBJECT(
+                            'actor_id', participant.actor_id,
+                            'canonical_name', actor.name,
+                            'aliases', COALESCE(actor.aliases, ARRAY[]::text[]),
+                            'role', participant.role,
+                            'side', participant.side,
+                            'raw_name', participant.raw_name,
+                            'actor_type', actor.type,
+                            'country', actor.country,
+                            'confidence', participant.confidence,
+                            'is_primary', participant.is_primary
+                        )
+                        ORDER BY participant.side, participant.role, participant.id
+                    )
+                    FROM event_actor_participants participant
+                    JOIN actors actor ON actor.id = participant.actor_id
+                    WHERE participant.event_id = e.id
+                ),
+                '[]'::jsonb
+            ) AS actor_participants,
+            s.id AS source_id,
+            s.source_url,
+            s.source_handle,
+            s.source_rating,
+            s.source_tier,
+            s.posted_at,
+            s.ingested_at,
+            COALESCE(NULLIF(s.translated_text, ''), NULLIF(s.clean_text, ''), s.raw_text) AS report_text,
+            ST_X(e.geom) AS longitude,
+            ST_Y(e.geom) AS latitude
+        FROM events e
+        LEFT JOIN actors ai ON ai.id = e.actor_initiator_id
+        LEFT JOIN actors at ON at.id = e.actor_target_id
+        LEFT JOIN osint_sources s ON s.id = e.osint_source_id
+        WHERE {where_sql}
+        ORDER BY COALESCE(e.started_at, e.created_at) DESC, e.id DESC
+        LIMIT 1000
+        """,
+        params,
+    )
+
+    event_ids = [row["id"] for row in event_rows]
+    if not event_ids:
+        raise HTTPException(status_code=404, detail="No events found for this location and time window")
+
+    links = fetch_all(
+        """
+        SELECT
+            el.id,
+            el.event_id_1,
+            el.event_id_2,
+            el.relationship_type,
+            el.link_confidence,
+            el.status,
+            el.notes,
+            CASE
+                WHEN el.event_id_1 = ANY(%(event_ids)s) THEN el.event_id_1
+                ELSE el.event_id_2
+            END AS local_event_id,
+            CASE
+                WHEN el.event_id_1 = ANY(%(event_ids)s) THEN el.event_id_2
+                ELSE el.event_id_1
+            END AS related_event_id
+        FROM event_links el
+        WHERE el.event_id_1 = ANY(%(event_ids)s) OR el.event_id_2 = ANY(%(event_ids)s)
+        ORDER BY el.link_confidence DESC NULLS LAST, el.created_at DESC
+        LIMIT 500
+        """,
+        {"event_ids": event_ids},
+    )
+    campaigns = fetch_all(
+        """
+        SELECT
+            c.id,
+            c.name,
+            c.status,
+            COUNT(DISTINCT ce.event_id)::int AS matching_event_count,
+            MAX(COALESCE(e.started_at, e.created_at)) AS latest_event_at
+        FROM campaigns c
+        JOIN campaign_events ce ON ce.campaign_id = c.id
+        JOIN events e ON e.id = ce.event_id
+        WHERE ce.event_id = ANY(%(event_ids)s)
+          AND c.status <> 'deleted'
+        GROUP BY c.id, c.name, c.status
+        ORDER BY matching_event_count DESC, latest_event_at DESC
+        """,
+        {"event_ids": event_ids},
+    )
+
+    class_counts = Counter(row.get("event_class") or "unknown" for row in event_rows)
+    actor_counts = Counter()
+    for row in event_rows:
+        participant_names = [
+            participant.get("canonical_name")
+            for participant in (row.get("actor_participants") or [])
+            if participant.get("canonical_name")
+        ]
+        if not participant_names:
+            participant_names = [row.get("actor_initiator_name"), row.get("actor_target_name")]
+        actor_counts.update(
+            actor_name
+            for actor_name in set(participant_names)
+            if actor_name and actor_name.strip().lower() not in IGNORED_SHARED_ACTOR_NAMES
+        )
+    weapon_counts = Counter(
+        weapon
+        for row in event_rows
+        for weapon in (row.get("weapon_system"), row.get("weapon_category"))
+        if weapon and weapon.strip().lower() not in IGNORED_SHARED_WEAPON_NAMES
+    )
+
+    dated_events = [row for row in event_rows if row.get("started_at") or row.get("created_at")]
+    now = time.time()
+    recent_7d_count = sum(
+        1 for row in dated_events if now - (row.get("started_at") or row["created_at"]).timestamp() <= 7 * 86400
+    )
+    previous_7d_count = sum(
+        1
+        for row in dated_events
+        if 7 * 86400 < now - (row.get("started_at") or row["created_at"]).timestamp() <= 14 * 86400
+    )
+    if previous_7d_count:
+        trend_percent = round(((recent_7d_count - previous_7d_count) / previous_7d_count) * 100)
+    else:
+        trend_percent = 100 if recent_7d_count else 0
+
+    severities = [row["severity"] for row in event_rows if row.get("severity") is not None]
+    average_severity = round(sum(severities) / len(severities), 1) if severities else None
+    high_escalation_count = sum(1 for row in event_rows if row.get("escalation_potential") == "high")
+    volume_score = min(25.0, len(event_rows) / 10 * 25)
+    trend_score = min(25.0, max(0.0, trend_percent) / 100 * 25)
+    severity_score = ((average_severity or 0) / 5) * 25
+    escalation_score = (high_escalation_count / len(event_rows)) * 25
+    risk_score = round(volume_score + trend_score + severity_score + escalation_score)
+    risk_level = "high" if risk_score >= 70 else "elevated" if risk_score >= 50 else "guarded" if risk_score >= 30 else "low"
+    projected_next_7d = max(0, round(recent_7d_count + ((recent_7d_count - previous_7d_count) * 0.5)))
+    forecast_margin = max(1, round(projected_next_7d * 0.35))
+    dominant_class, dominant_count = class_counts.most_common(1)[0]
+
+    daily_counts = Counter(
+        (row.get("started_at") or row["created_at"]).date().isoformat()
+        for row in dated_events
+    )
+    first_day = datetime.now(timezone.utc).date() - timedelta(days=lookback_days - 1)
+    daily_count_rows = [
+        {
+            "date": (first_day + timedelta(days=offset)).isoformat(),
+            "count": daily_counts.get((first_day + timedelta(days=offset)).isoformat(), 0),
+        }
+        for offset in range(lookback_days)
+    ]
+    confidence = "medium" if len(event_rows) >= 8 else "low"
+    if len(event_rows) >= 15 and recent_7d_count + previous_7d_count >= 6:
+        confidence = "high"
+
+    features = []
+    reports = []
+    for row in event_rows:
+        geometry = None
+        if row["longitude"] is not None and row["latitude"] is not None:
+            geometry = GeoJSONGeometry(type="Point", coordinates=[row["longitude"], row["latitude"]])
+        properties = {
+            key: value
+            for key, value in row.items()
+            if key not in {"longitude", "latitude", "report_text"}
+            and not key.startswith("source_")
+            and key not in {"posted_at", "ingested_at"}
+        }
+        features.append(GeoJSONFeature(geometry=geometry, properties=properties).model_dump())
+        if row.get("source_id"):
+            reports.append(
+                {
+                    "id": row["source_id"],
+                    "event_id": row["id"],
+                    "source_url": row.get("source_url"),
+                    "source_handle": row.get("source_handle"),
+                    "source_rating": row.get("source_rating"),
+                    "source_tier": row.get("source_tier"),
+                    "posted_at": row.get("posted_at"),
+                    "ingested_at": row.get("ingested_at"),
+                    "text": row.get("report_text"),
+                }
+            )
+
+    return {
+        "location": {
+            "scope": scope,
+            "name": name.strip(),
+            "admin1": admin1.strip() if admin1 else (name.strip() if scope == "admin1" else event_rows[0].get("state")),
+            "country": country.strip() if country else event_rows[0].get("country"),
+            "lookback_days": lookback_days,
+        },
+        "summary": {
+            "event_count": len(event_rows),
+            "report_count": len(reports),
+            "average_severity": average_severity,
+            "max_severity": max(severities) if severities else None,
+            "recent_7d_count": recent_7d_count,
+            "previous_7d_count": previous_7d_count,
+            "trend_percent": trend_percent,
+            "confirmed_links": sum(1 for link in links if link.get("status") == "confirmed"),
+            "proposed_links": sum(1 for link in links if link.get("status") == "proposed"),
+            "campaign_count": len(campaigns),
+        },
+        "outlook": {
+            "risk_score": risk_score,
+            "risk_level": risk_level,
+            "projected_next_7d": projected_next_7d,
+            "projected_range": [max(0, projected_next_7d - forecast_margin), projected_next_7d + forecast_margin],
+            "likely_event_class": dominant_class,
+            "likely_event_class_share": round(dominant_count / len(event_rows), 2),
+            "confidence": confidence,
+            "method": "Heuristic outlook based on 30-day volume, 7-day momentum, severity, escalation potential, and class recurrence.",
+        },
+        "class_breakdown": [{"name": key, "count": value} for key, value in class_counts.most_common()],
+        "actor_breakdown": [{"name": key, "count": value} for key, value in actor_counts.most_common(12)],
+        "weapon_breakdown": [{"name": key, "count": value} for key, value in weapon_counts.most_common(12)],
+        "daily_counts": daily_count_rows,
+        "events": {"type": "FeatureCollection", "features": features},
+        "reports": reports,
+        "links": links,
+        "campaigns": campaigns,
+    }
 
 
 @app.post("/campaigns/link-events")
@@ -788,6 +1637,7 @@ def list_campaigns(
             LEFT JOIN events e ON e.id = ce.event_id
             LEFT JOIN actors ai ON ai.id = e.actor_initiator_id
             LEFT JOIN actors at ON at.id = e.actor_target_id
+            WHERE c.status <> 'deleted'
         )
         SELECT
             id,
@@ -807,7 +1657,16 @@ def list_campaigns(
             ARRAY_REMOVE(ARRAY_AGG(DISTINCT weapon_system), NULL) AS weapon_systems,
             ARRAY_REMOVE(ARRAY_AGG(DISTINCT weapon_category), NULL) AS weapon_categories,
             ARRAY_REMOVE(ARRAY_AGG(DISTINCT initiator_name), NULL) AS initiator_names,
-            ARRAY_REMOVE(ARRAY_AGG(DISTINCT target_name), NULL) AS target_names
+            ARRAY_REMOVE(ARRAY_AGG(DISTINCT target_name), NULL) AS target_names,
+            ARRAY(
+                SELECT DISTINCT actor.name
+                FROM campaign_events campaign_participant_event
+                JOIN event_actor_participants participant
+                  ON participant.event_id = campaign_participant_event.event_id
+                JOIN actors actor ON actor.id = participant.actor_id
+                WHERE campaign_participant_event.campaign_id = campaign_rows.id
+                ORDER BY actor.name
+            ) AS participant_names
         FROM campaign_rows
         GROUP BY id, name, description, status, created_at
         ORDER BY latest_event_at DESC NULLS LAST, created_at DESC
@@ -815,6 +1674,50 @@ def list_campaigns(
         """,
         {"limit": limit},
     )
+
+
+@app.delete("/campaigns/{campaign_id}")
+def delete_campaign(
+    campaign_id: int,
+    user: AuthUser = Depends(require_roles("admin")),
+) -> Dict[str, object]:
+    campaign = fetch_one(
+        """
+        SELECT
+            c.id,
+            c.name,
+            c.status,
+            COUNT(ce.event_id)::int AS event_count
+        FROM campaigns c
+        LEFT JOIN campaign_events ce ON ce.campaign_id = c.id
+        WHERE c.id = %(campaign_id)s
+        GROUP BY c.id, c.name, c.status
+        """,
+        {"campaign_id": campaign_id},
+    )
+    if not campaign or campaign["status"] == "deleted":
+        raise HTTPException(status_code=404, detail="Campaign not found")
+
+    execute(
+        "UPDATE campaigns SET status = 'deleted' WHERE id = %(campaign_id)s",
+        {"campaign_id": campaign_id},
+    )
+    execute(
+        """
+        INSERT INTO audit_log (entity_type, entity_id, action, actor, details)
+        VALUES ('campaign', %(campaign_id)s, 'campaign_deleted', %(actor)s, %(details)s)
+        """,
+        {
+            "campaign_id": campaign_id,
+            "actor": user.username,
+            "details": f"name={campaign['name']}; event_count={campaign['event_count']}",
+        },
+    )
+    return {
+        "message": "Campaign deleted",
+        "campaign_id": campaign_id,
+        "event_count": campaign["event_count"],
+    }
 
 
 @app.get("/campaigns/{campaign_id}/events", response_model=GeoJSONFeatureCollection)
@@ -842,13 +1745,38 @@ def get_campaign_events(
             e.is_marked_interest,
             ai.name AS actor_initiator_name,
             at.name AS actor_target_name,
+            COALESCE(
+                (
+                    SELECT JSONB_AGG(
+                        JSONB_BUILD_OBJECT(
+                            'actor_id', participant.actor_id,
+                            'canonical_name', actor.name,
+                            'aliases', COALESCE(actor.aliases, ARRAY[]::text[]),
+                            'role', participant.role,
+                            'side', participant.side,
+                            'raw_name', participant.raw_name,
+                            'actor_type', actor.type,
+                            'country', actor.country,
+                            'confidence', participant.confidence,
+                            'is_primary', participant.is_primary
+                        )
+                        ORDER BY participant.side, participant.role, participant.id
+                    )
+                    FROM event_actor_participants participant
+                    JOIN actors actor ON actor.id = participant.actor_id
+                    WHERE participant.event_id = e.id
+                ),
+                '[]'::jsonb
+            ) AS actor_participants,
             ST_X(e.geom) AS lon,
             ST_Y(e.geom) AS lat
         FROM campaign_events ce
+        JOIN campaigns c ON c.id = ce.campaign_id
         JOIN events e ON e.id = ce.event_id
         LEFT JOIN actors ai ON ai.id = e.actor_initiator_id
         LEFT JOIN actors at ON at.id = e.actor_target_id
         WHERE ce.campaign_id = %(campaign_id)s
+          AND c.status <> 'deleted'
         ORDER BY COALESCE(e.started_at, e.created_at) DESC, e.id DESC
         """,
         {"campaign_id": campaign_id},
@@ -874,8 +1802,10 @@ def get_campaign_network(
     event_rows = fetch_all(
         """
         SELECT event_id
-        FROM campaign_events
-        WHERE campaign_id = %(campaign_id)s
+        FROM campaign_events ce
+        JOIN campaigns c ON c.id = ce.campaign_id
+        WHERE ce.campaign_id = %(campaign_id)s
+          AND c.status <> 'deleted'
         """,
         {"campaign_id": campaign_id},
     )
@@ -900,6 +1830,11 @@ def get_campaign_network(
                     THEN string_to_array(split_part(split_part(el.notes, 'factors=', 2), ';', 1), ',')
                 ELSE ARRAY[]::text[]
             END AS link_factors,
+            CASE
+                WHEN POSITION('location_class_count=' IN COALESCE(el.notes, '')) > 0
+                    THEN COALESCE(NULLIF(split_part(split_part(el.notes, 'location_class_count=', 2), ';', 1), '')::int, 0)
+                ELSE 0
+            END AS location_class_count,
             CASE
                 WHEN e1.geom IS NOT NULL AND e2.geom IS NOT NULL
                     THEN ROUND((ST_Distance(e1.geom::geography, e2.geom::geography) / 1000.0)::numeric, 1)::float
@@ -932,14 +1867,14 @@ def get_campaign_network(
                 ELSE NULL
             END AS shared_weapon,
             ARRAY(
-                SELECT DISTINCT shared_actor_name
-                FROM (
-                    VALUES
-                        (CASE WHEN e1.actor_initiator_id IS NOT NULL AND e1.actor_initiator_id IN (e2.actor_initiator_id, e2.actor_target_id) THEN e1_initiator.name END),
-                        (CASE WHEN e1.actor_target_id IS NOT NULL AND e1.actor_target_id IN (e2.actor_initiator_id, e2.actor_target_id) THEN e1_target.name END)
-                ) AS shared(shared_actor_name)
-                WHERE shared_actor_name IS NOT NULL
-                  AND NOT (LOWER(TRIM(shared_actor_name)) = ANY(%(ignored_shared_actor_names)s))
+                SELECT DISTINCT actor.name
+                FROM event_actor_participants first_participant
+                JOIN event_actor_participants second_participant
+                  ON second_participant.actor_id = first_participant.actor_id
+                 AND second_participant.event_id = e2.id
+                JOIN actors actor ON actor.id = first_participant.actor_id
+                WHERE first_participant.event_id = e1.id
+                  AND NOT (LOWER(TRIM(actor.name)) = ANY(%(ignored_shared_actor_names)s))
             ) AS shared_actor_names
         FROM event_links el
         JOIN events e1 ON e1.id = el.event_id_1
@@ -978,6 +1913,29 @@ def get_campaign_network(
             e.event_phase,
             ai.name AS actor_initiator_name,
             at.name AS actor_target_name,
+            COALESCE(
+                (
+                    SELECT JSONB_AGG(
+                        JSONB_BUILD_OBJECT(
+                            'actor_id', participant.actor_id,
+                            'canonical_name', actor.name,
+                            'aliases', COALESCE(actor.aliases, ARRAY[]::text[]),
+                            'role', participant.role,
+                            'side', participant.side,
+                            'raw_name', participant.raw_name,
+                            'actor_type', actor.type,
+                            'country', actor.country,
+                            'confidence', participant.confidence,
+                            'is_primary', participant.is_primary
+                        )
+                        ORDER BY participant.side, participant.role, participant.id
+                    )
+                    FROM event_actor_participants participant
+                    JOIN actors actor ON actor.id = participant.actor_id
+                    WHERE participant.event_id = e.id
+                ),
+                '[]'::jsonb
+            ) AS actor_participants,
             ST_X(e.geom) AS longitude,
             ST_Y(e.geom) AS latitude
         FROM events e
@@ -1058,6 +2016,27 @@ def get_event(event_id: int, _: AuthUser = Depends(require_roles("admin", "analy
         {"event_id": event_id},
     )
 
+    actor_participants = fetch_all(
+        """
+        SELECT
+            participant.actor_id,
+            actor.name AS canonical_name,
+            COALESCE(actor.aliases, ARRAY[]::text[]) AS aliases,
+            participant.role,
+            participant.side,
+            participant.raw_name,
+            actor.type AS actor_type,
+            actor.country,
+            participant.confidence,
+            participant.is_primary
+        FROM event_actor_participants participant
+        JOIN actors actor ON actor.id = participant.actor_id
+        WHERE participant.event_id = %(event_id)s
+        ORDER BY participant.side, participant.role, participant.id
+        """,
+        {"event_id": event_id},
+    )
+
     proposed_links = fetch_all(
         """
         SELECT
@@ -1074,15 +2053,34 @@ def get_event(event_id: int, _: AuthUser = Depends(require_roles("admin", "analy
             related.description AS related_description,
             related.weapon_system AS related_weapon_system,
             related.weapon_category AS related_weapon_category,
+            COALESCE(
+                (
+                    SELECT JSONB_AGG(
+                        JSONB_BUILD_OBJECT(
+                            'actor_id', participant.actor_id,
+                            'canonical_name', actor.name,
+                            'aliases', COALESCE(actor.aliases, ARRAY[]::text[]),
+                            'role', participant.role,
+                            'side', participant.side,
+                            'raw_name', participant.raw_name
+                        )
+                        ORDER BY participant.side, participant.role, participant.id
+                    )
+                    FROM event_actor_participants participant
+                    JOIN actors actor ON actor.id = participant.actor_id
+                    WHERE participant.event_id = related.id
+                ),
+                '[]'::jsonb
+            ) AS related_actor_participants,
             ARRAY(
-                SELECT DISTINCT shared_actor_name
-                FROM (
-                    VALUES
-                        (CASE WHEN current_event.actor_initiator_id IS NOT NULL AND current_event.actor_initiator_id IN (related.actor_initiator_id, related.actor_target_id) THEN current_initiator.name END),
-                        (CASE WHEN current_event.actor_target_id IS NOT NULL AND current_event.actor_target_id IN (related.actor_initiator_id, related.actor_target_id) THEN current_target.name END)
-                ) AS shared(shared_actor_name)
-                WHERE shared_actor_name IS NOT NULL
-                  AND NOT (LOWER(TRIM(shared_actor_name)) = ANY(%(ignored_shared_actor_names)s))
+                SELECT DISTINCT actor.name
+                FROM event_actor_participants current_participant
+                JOIN event_actor_participants related_participant
+                  ON related_participant.actor_id = current_participant.actor_id
+                 AND related_participant.event_id = related.id
+                JOIN actors actor ON actor.id = current_participant.actor_id
+                WHERE current_participant.event_id = current_event.id
+                  AND NOT (LOWER(TRIM(actor.name)) = ANY(%(ignored_shared_actor_names)s))
             ) AS shared_actor_names,
             CASE
                 WHEN NULLIF(current_event.city, '') IS NOT NULL
@@ -1120,6 +2118,11 @@ def get_event(event_id: int, _: AuthUser = Depends(require_roles("admin", "analy
                     THEN string_to_array(split_part(split_part(el.notes, 'factors=', 2), ';', 1), ',')
                 ELSE ARRAY[]::text[]
             END AS link_factors,
+            CASE
+                WHEN POSITION('location_class_count=' IN COALESCE(el.notes, '')) > 0
+                    THEN COALESCE(NULLIF(split_part(split_part(el.notes, 'location_class_count=', 2), ';', 1), '')::int, 0)
+                ELSE 0
+            END AS location_class_count,
             el.relationship_type,
             el.link_confidence,
             el.status,
@@ -1150,7 +2153,12 @@ def get_event(event_id: int, _: AuthUser = Depends(require_roles("admin", "analy
         },
     )
 
-    return EventDetail(**row, sources=sources, proposed_links=proposed_links)
+    return EventDetail(
+        **row,
+        sources=sources,
+        actor_participants=actor_participants,
+        proposed_links=proposed_links,
+    )
 
 
 @app.patch("/events/{event_id}", response_model=EventDetail)

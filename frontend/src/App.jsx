@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  deleteCampaign,
   fetchCampaignEvents,
   fetchCampaignNetwork,
   fetchCampaigns,
@@ -15,6 +16,8 @@ import { useAuth } from "./auth/AuthContext";
 import BrandMark from "./components/BrandMark";
 import ControlBar from "./components/ControlBar";
 import EventDetailPanel from "./components/EventDetailPanel";
+import KeywordSearchPage from "./components/KeywordSearchPage";
+import LocationPage from "./components/LocationPage";
 import MapPanel from "./components/MapPanel";
 import NetworkPanel from "./components/NetworkPanel";
 import PortalPanel from "./components/PortalPanel";
@@ -193,6 +196,7 @@ function CampaignSummaryPanel({ campaign, events, selectedEventId, onSelectEvent
   const eventRows = events.map((feature) => feature.properties || {});
   const topEvents = eventRows.slice(0, 10);
   const actorNames = [
+    ...(campaign?.participant_names || []),
     ...(campaign?.initiator_names || []),
     ...(campaign?.target_names || [])
   ].filter(Boolean);
@@ -278,9 +282,13 @@ export default function App() {
       ? "portal"
       : window.location.pathname === "/campaign"
         ? "campaign"
-        : window.location.pathname === "/surveille"
-          ? "surveille"
-          : "dashboard";
+        : window.location.pathname === "/location"
+          ? "location"
+          : window.location.pathname === "/search"
+            ? "search"
+            : window.location.pathname === "/surveille"
+              ? "surveille"
+              : "dashboard";
 
   if (route === "portal") {
     return (
@@ -302,6 +310,22 @@ export default function App() {
     return (
       <ProtectedRoute allowedRoles={["admin", "analyst", "viewer"]} workspace="dashboard">
         <SurveillePage />
+      </ProtectedRoute>
+    );
+  }
+
+  if (route === "location") {
+    return (
+      <ProtectedRoute allowedRoles={["admin", "analyst", "viewer"]} workspace="dashboard">
+        <LocationPage />
+      </ProtectedRoute>
+    );
+  }
+
+  if (route === "search") {
+    return (
+      <ProtectedRoute allowedRoles={["admin", "analyst", "viewer"]} workspace="dashboard">
+        <KeywordSearchPage />
       </ProtectedRoute>
     );
   }
@@ -444,6 +468,7 @@ function DashboardPage() {
             canUseAnalysisPanels ? (eventId) => { window.location.href = `/campaign?event=${eventId}`; } : undefined
           }
           onSurveille={(eventId) => { window.location.href = `/surveille?event=${eventId}`; }}
+          onViewLocation={(eventId) => { window.location.href = `/location?event=${eventId}`; }}
         />
         {canUseAnalysisPanels && (
           <aside className="sidebar-stack">
@@ -726,6 +751,7 @@ function CampaignPage() {
   const [network, setNetwork] = useState({ nodes: [], edges: [] });
   const [selectedEventId, setSelectedEventId] = useState(initialEventId);
   const [loading, setLoading] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState(null);
   const selectedCampaign = campaigns.find((campaign) => campaign.id === selectedCampaignId);
   const heatmapEventIds = selectedCampaign?.event_ids || [];
@@ -740,7 +766,8 @@ function CampaignPage() {
       const campaignFromEvent = initialEventId
         ? campaignRows.find((campaign) => campaign.event_ids?.map(Number).includes(initialEventId))
         : null;
-      const nextCampaignId = selectedCampaignId || campaignFromEvent?.id || campaignRows[0]?.id || null;
+      const selectedCampaignStillExists = campaignRows.some((campaign) => campaign.id === selectedCampaignId);
+      const nextCampaignId = (selectedCampaignStillExists ? selectedCampaignId : null) || campaignFromEvent?.id || campaignRows[0]?.id || null;
       setSelectedCampaignId(nextCampaignId);
 
       if (nextCampaignId) {
@@ -807,6 +834,38 @@ function CampaignPage() {
     window.history.replaceState({}, "", url);
   }, [selectedEventId]);
 
+  const handleDeleteCampaign = async () => {
+    if (!selectedCampaign || deleting) return;
+    const confirmed = window.confirm(
+      `Delete "${selectedCampaign.name}"? Events and event links will be preserved.`
+    );
+    if (!confirmed) return;
+
+    setDeleting(true);
+    setError(null);
+    try {
+      await deleteCampaign(selectedCampaign.id);
+      const remainingCampaigns = campaigns.filter((campaign) => campaign.id !== selectedCampaign.id);
+      const nextCampaign = remainingCampaigns[0] || null;
+      setCampaigns(remainingCampaigns);
+      setSelectedCampaignId(nextCampaign?.id || null);
+      setSelectedEventId(nextCampaign?.event_ids?.[0] || null);
+
+      if (!nextCampaign) {
+        setEvents([]);
+        setNetwork({ nodes: [], edges: [] });
+        const url = new URL(window.location.href);
+        url.searchParams.delete("campaign");
+        url.searchParams.delete("event");
+        window.history.replaceState({}, "", url);
+      }
+    } catch (err) {
+      setError(err.message || "Failed to delete campaign.");
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   return (
     <div className="app-shell campaign-shell">
       <header className="campaign-header">
@@ -828,6 +887,9 @@ function CampaignPage() {
           </button>
           <button className="ghost-button" type="button" onClick={loadCampaigns} disabled={loading}>
             Refresh
+          </button>
+          <button className="ghost-button" type="button" onClick={() => { window.location.href = "/search"; }}>
+            Search
           </button>
           <button className="ghost-button" type="button" onClick={() => { window.location.href = "/"; }}>
             Dashboard
@@ -851,7 +913,19 @@ function CampaignPage() {
           <div className="panel campaign-list-panel">
             <header className="panel-title-row">
               <h2>Campaigns</h2>
-              <span className="mono">{campaigns.length} active</span>
+              <div className="campaign-list-header-actions">
+                <span className="mono">{campaigns.length} active</span>
+                {auth.user?.role === "admin" && selectedCampaign && (
+                  <button
+                    className="campaign-delete-button"
+                    type="button"
+                    onClick={handleDeleteCampaign}
+                    disabled={deleting}
+                  >
+                    {deleting ? "Deleting..." : "Delete"}
+                  </button>
+                )}
+              </div>
             </header>
             <div className="campaign-list">
               {campaigns.map((campaign) => (

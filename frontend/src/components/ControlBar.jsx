@@ -106,6 +106,9 @@ export default function ControlBar({
         <button className="theme-toggle" type="button" onClick={onToggleTheme}>
           {theme === "dark" ? "Light" : "Dark"}
         </button>
+        <button className="ghost-button" type="button" onClick={() => { window.location.href = "/search"; }}>
+          Search
+        </button>
         {user?.role === "admin" && (
           <button className="ghost-button" type="button" onClick={onManageUsers}>
             Users

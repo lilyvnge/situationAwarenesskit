@@ -79,6 +79,33 @@ export async function fetchEventDetail(eventId) {
   return apiGet(`/events/${eventId}`);
 }
 
+export async function searchReports({
+  query,
+  startDate,
+  endDate,
+  country,
+  admin1,
+  city,
+  eventClass,
+  actor,
+  limit = 50,
+  offset = 0
+}) {
+  const params = new URLSearchParams({
+    q: query,
+    limit: String(limit),
+    offset: String(offset)
+  });
+  if (startDate) params.set("start_date", `${startDate}T00:00:00Z`);
+  if (endDate) params.set("end_date", `${endDate}T23:59:59Z`);
+  if (country) params.set("country", country);
+  if (admin1) params.set("admin1", admin1);
+  if (city) params.set("city", city);
+  if (eventClass) params.set("event_class", eventClass);
+  if (actor) params.set("actor", actor);
+  return apiGet(`/search/reports?${params.toString()}`);
+}
+
 export async function fetchNetwork(eventId) {
   const suffix = eventId ? `?event_id=${eventId}&limit=300` : "?limit=300";
   return apiGet(`/events/network${suffix}`);
@@ -94,6 +121,31 @@ export async function fetchCampaignEvents(campaignId) {
 
 export async function fetchCampaignNetwork(campaignId) {
   return apiGet(`/campaigns/${campaignId}/network`);
+}
+
+export async function deleteCampaign(campaignId) {
+  return apiRequest(`/campaigns/${campaignId}`, {
+    method: "DELETE"
+  });
+}
+
+export async function fetchLocations({ lookbackDays = 30, limit = 250 } = {}) {
+  const params = new URLSearchParams({
+    lookback_days: String(lookbackDays),
+    limit: String(limit)
+  });
+  return apiGet(`/locations?${params.toString()}`);
+}
+
+export async function fetchLocationAnalysis({ scope, name, country, admin1, lookbackDays = 30 }) {
+  const params = new URLSearchParams({
+    scope,
+    name,
+    lookback_days: String(lookbackDays)
+  });
+  if (country) params.set("country", country);
+  if (admin1 && scope === "city") params.set("admin1", admin1);
+  return apiGet(`/locations/analysis?${params.toString()}`);
 }
 
 export async function runEventLinking() {
