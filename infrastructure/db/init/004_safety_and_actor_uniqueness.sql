@@ -31,6 +31,47 @@ FROM _actor_map m
 WHERE e.actor_target_id = m.old_id
   AND m.old_id <> m.keep_id;
 
+-- Existing databases may already have the richer actor-participant tables from
+-- later migrations. Repoint those references before deleting duplicate actors.
+DO $$
+BEGIN
+    IF TO_REGCLASS('event_actor_participants') IS NOT NULL THEN
+        EXECUTE $sql$
+            DELETE FROM event_actor_participants participant
+            USING _actor_map actor_map
+            WHERE participant.actor_id = actor_map.old_id
+              AND actor_map.old_id <> actor_map.keep_id
+              AND EXISTS (
+                  SELECT 1
+                  FROM event_actor_participants retained
+                  WHERE retained.event_id = participant.event_id
+                    AND retained.actor_id = actor_map.keep_id
+                    AND retained.role = participant.role
+                    AND retained.side = participant.side
+              )
+        $sql$;
+
+        EXECUTE $sql$
+            UPDATE event_actor_participants participant
+            SET actor_id = actor_map.keep_id
+            FROM _actor_map actor_map
+            WHERE participant.actor_id = actor_map.old_id
+              AND actor_map.old_id <> actor_map.keep_id
+        $sql$;
+    END IF;
+
+    IF TO_REGCLASS('actor_aliases') IS NOT NULL THEN
+        EXECUTE $sql$
+            UPDATE actor_aliases alias
+            SET actor_id = actor_map.keep_id
+            FROM _actor_map actor_map
+            WHERE alias.actor_id = actor_map.old_id
+              AND actor_map.old_id <> actor_map.keep_id
+        $sql$;
+    END IF;
+END;
+$$;
+
 DELETE FROM actors a
 USING _actor_map m
 WHERE a.id = m.old_id

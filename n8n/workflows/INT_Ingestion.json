@@ -85,7 +85,7 @@
     },
     {
       "parameters": {
-        "url": "http://backend:8000/health",
+        "url": "={{ ($env.BACKEND_API_URL || 'http://backend:8000').replace(/\\\/$/, '') + '/health' }}",
         "options": {}
       },
       "id": "83fb766f-a1a4-455d-a3f4-dd806379f6a9",
