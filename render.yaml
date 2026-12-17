@@ -90,10 +90,24 @@ services:
         value: "5678"
       - key: N8N_PROTOCOL
         value: https
-      - key: WEBHOOK_URL
+      - key: N8N_WEBHOOK_URL
         value: https://situation-awarenesskit-n8n.onrender.com/
       - key: N8N_EDITOR_BASE_URL
         value: https://situation-awarenesskit-n8n.onrender.com/
+      - key: NODE_OPTIONS
+        value: --max-old-space-size=384
+      - key: N8N_RUNNERS_ENABLED
+        value: "false"
+      - key: N8N_DIAGNOSTICS_ENABLED
+        value: "false"
+      - key: N8N_VERSION_NOTIFICATIONS_ENABLED
+        value: "false"
+      - key: N8N_CONCURRENCY_PRODUCTION_LIMIT
+        value: "1"
+      - key: EXECUTIONS_DATA_PRUNE
+        value: "true"
+      - key: EXECUTIONS_DATA_MAX_AGE
+        value: "168"
       - key: N8N_ENCRYPTION_KEY
         generateValue: true
       - key: N8N_SECURE_COOKIE

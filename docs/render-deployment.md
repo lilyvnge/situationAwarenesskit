@@ -87,6 +87,17 @@ name is unavailable and Render changes it, update these environment variables:
 - Web `VITE_API_BASE_URL`
 - API `CORS_ORIGINS`
 - API `N8N_INGEST_WEBHOOK_URL`
-- n8n `N8N_HOST`, `WEBHOOK_URL`, `N8N_EDITOR_BASE_URL`, and `BACKEND_API_URL`
+- n8n `N8N_HOST`, `N8N_WEBHOOK_URL`, `N8N_EDITOR_BASE_URL`, and `BACKEND_API_URL`
 
 Redeploy the affected services after changing a build-time `VITE_` value.
+
+## 6. Free-Tier n8n Limits
+
+The Blueprint gives n8n a 384 MB JavaScript heap and disables the optional
+internal task-runner process so it can start on Render's 512 MB free service.
+Production workflow concurrency is limited to one execution at a time.
+
+This is suitable for deployment testing, but free services sleep and scheduled
+workflows do not run while n8n is asleep. For continuous ingestion and reliable
+schedules, change the n8n service to Render's `1c-2g` plan or larger and remove
+the low-memory constraints after monitoring usage.
