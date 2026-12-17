@@ -104,20 +104,22 @@ services:
         value: postgresdb
       - key: DB_POSTGRESDB_DATABASE
         fromDatabase:
-          name: situation-awarenesskit-n8n-db
+          name: situation-awarenesskit-db
           property: database
       - key: DB_POSTGRESDB_HOST
         fromDatabase:
-          name: situation-awarenesskit-n8n-db
+          name: situation-awarenesskit-db
           property: host
       - key: DB_POSTGRESDB_USER
         fromDatabase:
-          name: situation-awarenesskit-n8n-db
+          name: situation-awarenesskit-db
           property: user
       - key: DB_POSTGRESDB_PASSWORD
         fromDatabase:
-          name: situation-awarenesskit-n8n-db
+          name: situation-awarenesskit-db
           property: password
+      - key: DB_POSTGRESDB_SCHEMA
+        value: n8n
       - key: BACKEND_API_URL
         value: https://situation-awarenesskit-api.onrender.com
       - key: CAMPAIGN_LINKER_USERNAME
@@ -148,11 +150,4 @@ databases:
     region: frankfurt
     databaseName: situation_awareness
     user: intel
-    ipAllowList: []
-
-  - name: situation-awarenesskit-n8n-db
-    plan: free
-    region: frankfurt
-    databaseName: n8n
-    user: n8n
     ipAllowList: []

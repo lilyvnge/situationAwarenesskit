@@ -1,8 +1,8 @@
 # Render Deployment
 
 This deployment publishes the existing React workspace and FastAPI API and runs
-n8n with separate managed PostgreSQL storage. The repository's `render.yaml`
-defines all services without committing credentials.
+n8n in a separate schema within the managed PostgreSQL database. The
+repository's `render.yaml` defines all services without committing credentials.
 
 ## 1. Create the Blueprint
 
@@ -13,8 +13,8 @@ defines all services without committing credentials.
 5. Provide the prompted secret values described below, then apply the Blueprint.
 
 The default Blueprint uses free service and database plans for initial testing.
-Free web services can sleep, and free Render PostgreSQL databases expire after
-30 days. Upgrade both PostgreSQL databases before storing operational data.
+Free web services can sleep, and the free Render PostgreSQL database expires
+after 30 days. Upgrade it before storing operational data.
 
 ## 2. Secret Values
 
@@ -44,7 +44,8 @@ admin:CHANGE_ME:admin,analyst:CHANGE_ME:analyst,viewer:CHANGE_ME:viewer,portal:C
 - `HUGGINGFACE_API_TOKEN`: token used by the ingestion workflow.
 
 Do not change the generated `JWT_SECRET_KEY` or `N8N_ENCRYPTION_KEY` after the
-services contain tokens or encrypted credentials.
+services contain tokens or encrypted credentials. Application tables use the
+`public` PostgreSQL schema; n8n's own tables use the separate `n8n` schema.
 
 ## 3. Initialize n8n
 
